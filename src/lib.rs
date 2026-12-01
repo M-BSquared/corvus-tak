@@ -27,11 +27,15 @@ use self::model::{
 use corvus_api::i18n::{tr as translate, tr_fmt as translate_fmt};
 use corvus_api::net::stream::Stream;
 use corvus_api::plugin::options::OptionSpec;
-use corvus_api::plugin::shapes::{hex, Style};
+use corvus_api::plugin::shapes::{hex, Style, DEFAULT_COLOR};
 use corvus_api::plugin::{Host, Info, MapEvent, McpTool, Plugin, Reply};
 
 pub const MCP_OPTION: &str = "ai";
 const KEY_PREFIX: &str = "c:";
+const LINE_PREFIX: &str = "l:";
+const GEO_PREFIX: &str = "g:";
+/// The key of the line or ring through the points of what is not sent yet.
+const PREVIEW_KEY: &str = "draw-preview";
 
 /// The switches of the plugin's gear.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -67,13 +71,35 @@ pub struct Editor {
     pub error: String,
 }
 
+/// What the operator is placing on the map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaceMode {
+    Marker,
+    Route,
+    Circle,
+    Drawing,
+}
+
 /// What the operator has typed and not sent yet.
 #[derive(Debug, Clone)]
 pub struct Form {
-    pub marker_type: String,
+    pub mode: PlaceMode,
+    pub marker_affiliation: String,
+    pub marker_symbol: String,
     pub marker_name: String,
     pub marker_remarks: String,
+    /// The radius of a circle, as typed.
+    pub radius: String,
+    /// The kind of a drawing: "polygon" or "rectangle".
+    pub shape_kind: String,
+    /// A pick is waited on: the next map click places, or adds a point.
     pub placing: bool,
+    /// The points of the route or drawing being drawn, `(lat, lon)`.
+    pub points: Vec<(f64, f64)>,
+    /// What was drawn is on its way out; it clears when the answer says so.
+    pub sending: bool,
+    /// The operator was told the collection is full; until it has room again.
+    pub told_full: bool,
     pub chat: String,
     /// The callsign being typed; `None` while the saved one is shown.
     pub callsign: Option<String>,
@@ -82,10 +108,17 @@ pub struct Form {
 impl Default for Form {
     fn default() -> Form {
         Form {
-            marker_type: "b-m-p-s-p-i".into(),
+            mode: PlaceMode::Marker,
+            marker_affiliation: "point".into(),
+            marker_symbol: model::PLACE_SYMBOLS[0].0.into(),
             marker_name: String::new(),
             marker_remarks: String::new(),
+            radius: "500".into(),
+            shape_kind: model::SHAPE_KINDS[0].0.into(),
             placing: false,
+            points: Vec::new(),
+            sending: false,
+            told_full: false,
             chat: String::new(),
             callsign: None,
         }
@@ -158,7 +191,7 @@ impl Plugin for Tak {
             name: "TAK",
             icon: "radio-tower",
             description: "ATAK, CivTAK and WinTAK contacts and markers on the Home map, and the aircraft on theirs",
-            version: "2.0.0",
+            version: "2.2.0",
             order: 36,
             can_tab: true,
         }
@@ -225,7 +258,7 @@ impl Plugin for Tak {
     fn close(&mut self, h: &mut Host) {
         self.open = false;
         self.editor = None;
-        self.stop_placing(h);
+        self.drop_points(h);
     }
 
     fn options_changed(&mut self, h: &mut Host) {
@@ -342,15 +375,28 @@ impl Tak {
                         if let Some(s) = v.get("status").filter(|s| s.is_object()) {
                             self.mirror.status = s.clone();
                         }
-                        if what == "marker" {
+                        // The route or drawing went out: its points and the preview go.
+                        if matches!(what, "route" | "shape") && self.form.sending {
+                            self.drop_points(h);
+                        }
+                        if matches!(what, "marker" | "route" | "circle" | "shape") {
                             let n = v.get("sent_to").and_then(Value::as_u64).unwrap_or(0);
-                            h.notify(
-                                "info",
-                                &translate_fmt("Marker sent to {n} connection(s).", &[("n", &n.to_string())]),
-                            );
+                            let said = match what {
+                                "route" => "Route sent to {n} connection(s).",
+                                "circle" => "Circle sent to {n} connection(s).",
+                                "shape" => "Drawing sent to {n} connection(s).",
+                                _ => "Marker sent to {n} connection(s).",
+                            };
+                            h.notify("info", &translate_fmt(said, &[("n", &n.to_string())]));
                         }
                     }
-                    Some(Err(e)) => h.notify("warning", &e),
+                    Some(Err(e)) => {
+                        // A refused route or drawing keeps its points for another try.
+                        if matches!(what, "route" | "shape") {
+                            self.form.sending = false;
+                        }
+                        h.notify("warning", &e);
+                    }
                 },
             }
         }
@@ -486,6 +532,28 @@ impl Tak {
                 true,
             );
             wanted.insert(key);
+            // The geometry of a route or a drawing, next to its marker.
+            let lon_lat = |pts: &[(f64, f64)]| -> Vec<[f64; 2]> { pts.iter().map(|(lat, lon)| [*lon, *lat]).collect() };
+            let geo = format!("{GEO_PREFIX}{}", c.uid);
+            if c.class == "route" && c.points.len() >= 2 {
+                let key = format!("{LINE_PREFIX}{}", c.uid);
+                h.map().line(&key, &lon_lat(&c.points), style, Some(3.0), false);
+                wanted.insert(key);
+            } else if c.class == "drawing" {
+                if let Some(radius) = c.radius_m {
+                    h.map()
+                        .circle(&geo, [c.lon, c.lat], radius, style, Some(0.12), Some(3.0));
+                    wanted.insert(geo);
+                } else if c.points.len() >= 3 {
+                    // The ring closes itself; a repeated last corner is folded in.
+                    h.map()
+                        .polygon(&geo, &lon_lat(&c.points), style, Some(0.12), Some(3.0), false);
+                    wanted.insert(geo);
+                } else if c.points.len() == 2 {
+                    h.map().line(&geo, &lon_lat(&c.points), style, Some(3.0), false);
+                    wanted.insert(geo);
+                }
+            }
         }
         for gone in self.drawn.difference(&wanted) {
             h.map().remove(gone);
@@ -512,15 +580,31 @@ impl Tak {
         n
     }
 
-    // ---- placing a marker -----------------------------------------------------
+    // ---- placing on the map ---------------------------------------------------
 
+    /// What the pick that is waited on says, for the mode that asked for it.
+    pub fn pick_hint(&self) -> &'static str {
+        match self.form.mode {
+            PlaceMode::Marker => "Click the map to place the marker. Escape or a right click cancels.",
+            PlaceMode::Route => {
+                "Click the map to add each point of the route. Escape or a right click ends the drawing."
+            }
+            PlaceMode::Circle => "Click the map to place the circle. Escape or a right click cancels.",
+            PlaceMode::Drawing => {
+                "Click the map to add each corner of the drawing. Escape or a right click ends the drawing."
+            }
+        }
+    }
+
+    /// Waits for the next map click: one that places (a marker, a circle
+    /// centre) or one of many (the points of a route or a drawing).
     pub fn start_placing(&mut self, h: &mut Host) {
+        if self.form.placing {
+            return;
+        }
         self.form.placing = true;
         h.pick_point();
-        h.notify(
-            "info",
-            &translate("Click the map to place the marker. Escape or a right click cancels."),
-        );
+        h.notify("info", &translate(self.pick_hint()));
     }
 
     pub fn stop_placing(&mut self, h: &mut Host) {
@@ -530,16 +614,176 @@ impl Tak {
         }
     }
 
+    /// Switches what is being placed; a pick in progress ends and the points
+    /// collected so far are dropped.
+    pub fn set_mode(&mut self, mode: PlaceMode, h: &mut Host) {
+        if self.form.mode == mode {
+            return;
+        }
+        self.form.mode = mode;
+        self.drop_points(h);
+    }
+
+    /// Switches the kind of drawing; the notice about a full collection starts
+    /// over.
+    pub fn set_shape_kind(&mut self, kind: &str) {
+        if self.form.shape_kind != kind {
+            self.form.shape_kind = kind.to_string();
+            self.form.told_full = false;
+        }
+    }
+
+    /// Ends the pick, drops the points collected so far and takes the preview
+    /// off.
+    pub fn drop_points(&mut self, h: &mut Host) {
+        self.stop_placing(h);
+        self.form.points.clear();
+        self.form.told_full = false;
+        self.form.sending = false;
+        h.map().remove(PREVIEW_KEY);
+    }
+
+    /// The most points the mode at hand collects: a route or a polygon stops
+    /// at what the core takes, a rectangle at its four corners.
+    fn point_cap(&self) -> usize {
+        match self.form.mode {
+            PlaceMode::Drawing if self.form.shape_kind == "rectangle" => 4,
+            _ => model::ROUTE_MAX,
+        }
+    }
+
+    /// What the operator is told once the collection is full.
+    fn full_hint(&self) -> &'static str {
+        match self.form.mode {
+            PlaceMode::Drawing if self.form.shape_kind == "rectangle" => "A rectangle has four corners.",
+            PlaceMode::Drawing => "A drawing holds at most 100 points.",
+            _ => "A route holds at most 100 points.",
+        }
+    }
+
+    /// The line or ring through the points collected so far, until it is sent.
+    fn draw_preview(&mut self, h: &mut Host) {
+        let pts: Vec<[f64; 2]> = self.form.points.iter().map(|(lat, lon)| [*lon, *lat]).collect();
+        let style = Style::color(DEFAULT_COLOR);
+        match self.form.mode {
+            PlaceMode::Drawing if pts.len() >= 3 => {
+                // The ring closes itself; a repeated last corner is folded in.
+                h.map().polygon(PREVIEW_KEY, &pts, style, Some(0.12), Some(3.0), true);
+            }
+            _ if pts.len() >= 2 => {
+                h.map().line(PREVIEW_KEY, &pts, style, Some(3.0), true);
+            }
+            _ => {
+                h.map().remove(PREVIEW_KEY);
+            }
+        }
+    }
+
+    /// Adds a point to what is being drawn and goes on waiting for the next.
+    /// At what the mode collects, the point is left out and the operator is
+    /// told once, until the collection has room again.
+    fn add_point(&mut self, at: [f64; 2], h: &mut Host) {
+        if self.form.points.len() >= self.point_cap() {
+            if !self.form.told_full {
+                self.form.told_full = true;
+                h.notify("warning", &translate(self.full_hint()));
+            }
+            h.pick_point();
+            return;
+        }
+        self.form.points.push((at[1], at[0]));
+        h.pick_point();
+        self.draw_preview(h);
+    }
+
+    /// Drops the last point of what is being drawn.
+    pub fn undo_point(&mut self, h: &mut Host) {
+        self.form.points.pop();
+        self.form.told_full = false;
+        self.draw_preview(h);
+    }
+
+    /// Whether the points collected make a thing worth sending.
+    pub fn can_send(&self) -> bool {
+        match self.form.mode {
+            PlaceMode::Drawing if self.form.shape_kind == "rectangle" => self.form.points.len() == 4,
+            PlaceMode::Drawing => self.form.points.len() >= 3,
+            _ => self.form.points.len() >= 2,
+        }
+    }
+
+    /// Sends what the points collected make: a route or a point drawing.
+    /// Nothing while it is not enough or one is under way; the points stay
+    /// until the answer says it went out, so a refusal costs no work.
+    pub fn send_points(&mut self, h: &mut Host) {
+        if self.form.sending || !self.can_send() {
+            return;
+        }
+        let (what, path, body) = match self.form.mode {
+            PlaceMode::Drawing => (
+                "shape",
+                "/api/tak/shape",
+                model::shape_body(
+                    &self.form.shape_kind,
+                    &self.form.points,
+                    &self.form.marker_name,
+                    &self.form.marker_remarks,
+                ),
+            ),
+            _ => (
+                "route",
+                "/api/tak/route",
+                model::route_body(&self.form.points, &self.form.marker_name, &self.form.marker_remarks),
+            ),
+        };
+        self.stop_placing(h);
+        self.form.sending = true;
+        self.act(what, path, body, h);
+    }
+
+    /// The radius as typed, in metres, when it is a number greater than 0.
+    fn circle_radius(&self) -> Option<f64> {
+        self.form
+            .radius
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|r| r.is_finite() && *r > 0.0)
+    }
+
+    /// The map was clicked while a pick of this plugin was waited on.
     fn place(&mut self, at: [f64; 2], h: &mut Host) {
-        self.form.placing = false;
-        let name = self.form.marker_name.trim();
-        let body = json!({
-            "lat": at[1], "lon": at[0],
-            "type": self.form.marker_type,
-            "callsign": if name.is_empty() { "Marker" } else { name },
-            "remarks": self.form.marker_remarks.trim(),
-        });
-        self.act("marker", "/api/tak/marker", body, h);
+        if !self.form.placing {
+            return;
+        }
+        match self.form.mode {
+            PlaceMode::Route | PlaceMode::Drawing => self.add_point(at, h),
+            PlaceMode::Marker => {
+                self.form.placing = false;
+                let name = self.form.marker_name.trim();
+                let body = json!({
+                    "lat": at[1], "lon": at[0],
+                    "type": model::marker_type(&self.form.marker_affiliation, &self.form.marker_symbol),
+                    "callsign": if name.is_empty() { "Marker" } else { name },
+                    "remarks": self.form.marker_remarks.trim(),
+                });
+                self.act("marker", "/api/tak/marker", body, h);
+            }
+            PlaceMode::Circle => {
+                self.form.placing = false;
+                match self.circle_radius() {
+                    Some(radius) => {
+                        let body =
+                            model::circle_body(at[1], at[0], radius, &self.form.marker_name, &self.form.marker_remarks);
+                        self.act("circle", "/api/tak/circle", body, h);
+                    }
+                    None => h.notify(
+                        "warning",
+                        &translate("The radius is a number of metres greater than 0."),
+                    ),
+                }
+            }
+        }
     }
 }
 
@@ -606,5 +850,551 @@ mod tests {
     fn a_new_plugin_shows_callsigns_and_hides_stale_contacts() {
         assert_eq!(Tak::default().opts, Opts::default());
         assert!(Opts::default().labels && !Opts::default().stale);
+    }
+
+    // ---- placing --------------------------------------------------------------
+
+    use corvus_api::net::http::Server;
+    use corvus_api::plugin::bus::Bus;
+    use corvus_api::plugin::shapes::{Kind, ShapeSet};
+    use corvus_api::plugin::Outbox;
+    use serde_json::Map;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// A backend that answers every request, keeping what was asked of it:
+    /// `sent_to: 2` while it agrees, the service's 409 reason while it refuses.
+    struct Backend {
+        server: Server,
+        seen: Arc<Mutex<Vec<(String, Value)>>>,
+        refuse: Arc<AtomicBool>,
+    }
+
+    impl Backend {
+        fn new() -> Backend {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let server = Server::local(listener.local_addr().unwrap().port());
+            let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+            let refuse = Arc::new(AtomicBool::new(false));
+            let (log, no) = (Arc::clone(&seen), Arc::clone(&refuse));
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let (log, no) = (Arc::clone(&log), Arc::clone(&no));
+                    std::thread::spawn(move || {
+                        let mut request = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = stream.read(&mut buf) {
+                            request.extend_from_slice(&buf[..n]);
+                            if n == 0 || whole(&request) {
+                                break;
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&request).to_string();
+                        let line = text
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .trim_end_matches(" HTTP/1.1")
+                            .to_string();
+                        let body = text
+                            .split_once("\r\n\r\n")
+                            .and_then(|(_, b)| serde_json::from_str(b).ok())
+                            .unwrap_or(Value::Null);
+                        log.lock().unwrap_or_else(|p| p.into_inner()).push((line, body));
+                        let said = if no.load(Ordering::SeqCst) {
+                            (
+                                "409 Nothing may send",
+                                r#"{"error":"No TAK connection is switched on, connected and allowed to send."}"#,
+                            )
+                        } else {
+                            ("200 OK", r#"{"ok":true,"uid":"corvus-1","sent_to":2}"#)
+                        };
+                        let _ = stream.write_all(
+                            format!(
+                                "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                said.0,
+                                said.1.len(),
+                                said.1
+                            )
+                            .as_bytes(),
+                        );
+                    });
+                }
+            });
+            Backend { server, seen, refuse }
+        }
+
+        /// Answers the next requests with the service's refusal.
+        fn refuse(&self, on: bool) {
+            self.refuse.store(on, Ordering::SeqCst);
+        }
+
+        fn posts(&self, path: &str) -> Vec<Value> {
+            self.seen
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .filter(|(l, _)| l == &format!("POST {path}"))
+                .map(|(_, b)| b.clone())
+                .collect()
+        }
+    }
+
+    fn whole(request: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(request);
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+            return false;
+        };
+        let want = head
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: ")?.parse().ok())
+            .unwrap_or(0);
+        body.len() >= want
+    }
+
+    /// Runs `f` with a host on the backend, as the registry does; `p` keeps its
+    /// state between calls.
+    fn with_host(
+        p: &mut Tak,
+        backend: &Backend,
+        shapes: &mut ShapeSet,
+        out: &mut Outbox,
+        f: impl FnOnce(&mut Tak, &mut Host),
+    ) {
+        let ctx = corvus_api::egui::Context::default();
+        let (mut saved, opts, mut bus, state) = (json!({}), Map::new(), Bus::default(), json!({}));
+        let info = p.info();
+        let mut host = Host::new(
+            &ctx,
+            &backend.server,
+            &state,
+            info,
+            shapes,
+            &mut saved,
+            &opts,
+            out,
+            &mut bus,
+        );
+        f(p, &mut host);
+    }
+
+    /// Waits until the backend has seen a POST of `path`.
+    fn posted(backend: &Backend, path: &str) -> Vec<Value> {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let posts = backend.posts(path);
+            if !posts.is_empty() || Instant::now() >= end {
+                return posts;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Runs the plugin until `ok` holds of what it has told the operator.
+    fn wait_for(p: &mut Tak, backend: &Backend, shapes: &mut ShapeSet, out: &mut Outbox, ok: impl Fn(&Outbox) -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            with_host(p, backend, shapes, out, |p, h| p.poll_jobs(h));
+            if ok(out) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("nothing was said of it; {:?}", out.notices);
+    }
+
+    /// Waits until the answer of what `p` asked has been told to the operator.
+    fn answer_of(p: &mut Tak, backend: &Backend, shapes: &mut ShapeSet, out: &mut Outbox, said: &str) {
+        wait_for(p, backend, shapes, out, |o| {
+            o.notices
+                .iter()
+                .any(|(_, level, text)| *level == "info" && text.contains(said))
+        });
+    }
+
+    #[test]
+    fn a_route_is_drawn_point_by_point_then_sent() {
+        let backend = Backend::new();
+        let (mut p, mut shapes, mut out) = (Tak::default(), ShapeSet::new("tak"), Outbox::default());
+        with_host(&mut p, &backend, &mut shapes, &mut out, |p, h| {
+            p.set_mode(PlaceMode::Route, h);
+            p.start_placing(h);
+            assert!(p.form.placing);
+            p.map_event(MapEvent::Picked([11.0, 48.0]), h);
+            p.map_event(MapEvent::Picked([11.1, 48.1]), h);
+            assert_eq!(p.form.points, [(48.0, 11.0), (48.1, 11.1)]);
+            assert!(p.form.placing, "the pick is asked for again after every point");
+            assert!(h.map().has(PREVIEW_KEY), "the line so far is on the map");
+            p.undo_point(h);
+            assert_eq!(p.form.points, [(48.0, 11.0)]);
+            assert!(!h.map().has(PREVIEW_KEY), "one point alone is no line");
+            p.map_event(MapEvent::Picked([11.2, 48.2]), h);
+            p.map_event(MapEvent::PickCancelled, h);
+            assert!(!p.form.placing, "Escape ends the drawing");
+            assert_eq!(p.form.points.len(), 2, "the points stay until they are sent");
+            p.map_event(MapEvent::Picked([11.9, 48.9]), h);
+            assert_eq!(p.form.points.len(), 2, "a click no pick waits for adds nothing");
+            p.form.marker_name = "Patrol".into();
+            p.form.marker_remarks = "fly low".into();
+            p.send_points(h);
+            assert!(!p.form.placing, "the pick ends with the sending");
+            assert_eq!(p.form.points.len(), 2, "the points stay until the answer");
+            assert!(p.form.sending);
+        });
+        assert!(shapes.has(PREVIEW_KEY), "the preview stays until the answer too");
+        let posts = posted(&backend, "/api/tak/route");
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert_eq!(posts[0]["callsign"], "Patrol");
+        assert_eq!(posts[0]["remarks"], "fly low");
+        assert_eq!(posts[0]["points"], json!([[48.0, 11.0], [48.2, 11.2]]));
+        answer_of(
+            &mut p,
+            &backend,
+            &mut shapes,
+            &mut out,
+            "Route sent to 2 connection(s).",
+        );
+        assert!(
+            p.form.points.is_empty() && !p.form.sending,
+            "the answer clears the drawing"
+        );
+        assert!(!shapes.has(PREVIEW_KEY), "the sent route takes its preview off");
+    }
+
+    #[test]
+    fn a_refused_send_keeps_the_route_for_another_try() {
+        let backend = Backend::new();
+        backend.refuse(true);
+        let (mut p, mut shapes, mut out) = (Tak::default(), ShapeSet::new("tak"), Outbox::default());
+        with_host(&mut p, &backend, &mut shapes, &mut out, |p, h| {
+            p.set_mode(PlaceMode::Route, h);
+            p.start_placing(h);
+            p.map_event(MapEvent::Picked([11.0, 48.0]), h);
+            p.map_event(MapEvent::Picked([11.1, 48.1]), h);
+            p.form.marker_name = "Patrol".into();
+            p.send_points(h);
+        });
+        // The refusal says why, once, and keeps the work.
+        wait_for(&mut p, &backend, &mut shapes, &mut out, |o| {
+            o.notices
+                .iter()
+                .any(|(_, level, text)| *level == "warning" && text.contains("allowed to send"))
+        });
+        assert_eq!(p.form.points, [(48.0, 11.0), (48.1, 11.1)], "the points stay");
+        assert!(!p.form.sending, "Send can be pressed again");
+        assert!(shapes.has(PREVIEW_KEY), "the preview stays with the points");
+        assert_eq!(
+            out.notices.iter().filter(|(_, level, _)| *level == "warning").count(),
+            1,
+            "the refusal is the only warning"
+        );
+        // The second try goes out, and the answer clears what it sent.
+        backend.refuse(false);
+        with_host(&mut p, &backend, &mut shapes, &mut out, |p, h| p.send_points(h));
+        answer_of(
+            &mut p,
+            &backend,
+            &mut shapes,
+            &mut out,
+            "Route sent to 2 connection(s).",
+        );
+        assert!(p.form.points.is_empty() && !p.form.sending);
+        assert!(!shapes.has(PREVIEW_KEY));
+        let posts = posted(&backend, "/api/tak/route");
+        assert_eq!(posts.len(), 2, "both tries were posted, {posts:?}");
+        assert_eq!(posts[0]["points"], posts[1]["points"], "the same points go out again");
+    }
+
+    #[test]
+    fn a_route_stops_at_what_the_core_takes_and_says_so_once() {
+        let backend = Backend::new();
+        let (mut p, mut shapes, mut out) = (Tak::default(), ShapeSet::new("tak"), Outbox::default());
+        with_host(&mut p, &backend, &mut shapes, &mut out, |p, h| {
+            p.set_mode(PlaceMode::Route, h);
+            p.start_placing(h);
+            for i in 0..model::ROUTE_MAX {
+                p.map_event(MapEvent::Picked([11.0 + i as f64 / 1000.0, 48.0]), h);
+            }
+            assert_eq!(p.form.points.len(), model::ROUTE_MAX);
+            for _ in 0..3 {
+                p.map_event(MapEvent::Picked([11.9, 48.9]), h);
+            }
+            assert_eq!(
+                p.form.points.len(),
+                model::ROUTE_MAX,
+                "a full route takes no more points"
+            );
+            assert!(p.form.placing, "the drawing itself goes on");
+            p.undo_point(h);
+            p.map_event(MapEvent::Picked([11.5, 48.5]), h);
+            assert_eq!(p.form.points.len(), model::ROUTE_MAX, "room made is filled again");
+        });
+        let told = out
+            .notices
+            .iter()
+            .filter(|(_, level, text)| *level == "warning" && text.contains("A route holds at most 100 points."))
+            .count();
+        assert_eq!(told, 1, "said once, not per further click: {:?}", out.notices);
+        assert!(backend.posts("/api/tak/route").is_empty(), "nothing was sent");
+    }
+
+    #[test]
+    fn switching_the_mode_or_closing_throws_a_half_drawn_route_away() {
+        let backend = Backend::new();
+        let (mut p, mut shapes, mut out) = (Tak::default(), ShapeSet::new("tak"), Outbox::default());
+        with_host(&mut p, &backend, &mut shapes, &mut out, |p, h| {
+            p.set_mode(PlaceMode::Route, h);
+            p.start_placing(h);
+            p.map_event(MapEvent::Picked([11.0, 48.0]), h);
+            p.map_event(MapEvent::Picked([11.1, 48.1]), h);
+            assert!(h.map().has(PREVIEW_KEY));
+            p.set_mode(PlaceMode::Marker, h);
+            assert!(p.form.points.is_empty() && !p.form.placing);
+            assert!(!h.map().has(PREVIEW_KEY));
+            p.set_mode(PlaceMode::Route, h);
+            p.start_placing(h);
+            p.map_event(MapEvent::Picked([11.0, 48.0]), h);
+            p.drop_points(h);
+            assert!(p.form.points.is_empty() && !p.form.placing);
+            assert!(!h.map().has(PREVIEW_KEY));
+            p.start_placing(h);
+            p.map_event(MapEvent::Picked([11.0, 48.0]), h);
+            p.close(h);
+            assert!(p.form.points.is_empty() && !p.form.placing);
+            assert!(!h.map().has(PREVIEW_KEY));
+        });
+        assert_eq!(out.pick, None);
+        assert!(backend.posts("/api/tak/route").is_empty(), "nothing was sent");
+    }
+
+    #[test]
+    fn a_drawing_is_collected_point_by_point_then_sent() {
+        let backend = Backend::new();
+        let (mut p, mut shapes, mut out) = (Tak::default(), ShapeSet::new("tak"), Outbox::default());
+        with_host(&mut p, &backend, &mut shapes, &mut out, |p, h| {
+            p.set_mode(PlaceMode::Drawing, h);
+            assert_eq!(p.form.shape_kind, "polygon", "the polygon comes first");
+            p.start_placing(h);
+            p.map_event(MapEvent::Picked([11.64, 48.07]), h);
+            p.map_event(MapEvent::Picked([11.65, 48.07]), h);
+            p.send_points(h);
+            assert!(!p.form.sending, "two corners are no drawing yet");
+            p.map_event(MapEvent::Picked([11.65, 48.08]), h);
+            let ring = h
+                .map()
+                .shapes()
+                .iter()
+                .find(|s| s.key == PREVIEW_KEY)
+                .cloned()
+                .expect("the preview is on the map");
+            assert!(
+                matches!(&ring.kind, Kind::Polygon { dashed: true, .. }),
+                "three corners close the dashed ring: {:?}",
+                ring.kind
+            );
+            p.map_event(MapEvent::PickCancelled, h);
+            assert!(!p.form.placing, "Escape ends the picking");
+            assert_eq!(p.form.points.len(), 3, "the corners stay");
+            p.drop_points(h);
+            assert!(p.form.points.is_empty(), "Cancel throws the drawing away");
+        });
+        assert!(!shapes.has(PREVIEW_KEY), "the cancel takes the preview off");
+
+        // The drawing goes out on the second try; a refusal costs no work.
+        backend.refuse(true);
+        with_host(&mut p, &backend, &mut shapes, &mut out, |p, h| {
+            p.start_placing(h);
+            for at in [[11.64, 48.07], [11.65, 48.07], [11.65, 48.08]] {
+                p.map_event(MapEvent::Picked(at), h);
+            }
+            p.form.marker_name = "Area 51".into();
+            p.send_points(h);
+        });
+        wait_for(&mut p, &backend, &mut shapes, &mut out, |o| {
+            o.notices
+                .iter()
+                .any(|(_, level, text)| *level == "warning" && text.contains("allowed to send"))
+        });
+        assert_eq!(p.form.points.len(), 3, "the corners stay for another try");
+        assert!(shapes.has(PREVIEW_KEY), "the preview stays with them");
+        backend.refuse(false);
+        with_host(&mut p, &backend, &mut shapes, &mut out, |p, h| p.send_points(h));
+        answer_of(
+            &mut p,
+            &backend,
+            &mut shapes,
+            &mut out,
+            "Drawing sent to 2 connection(s).",
+        );
+        let posts = posted(&backend, "/api/tak/shape");
+        assert_eq!(posts.len(), 2, "both tries were posted, {posts:?}");
+        for post in &posts {
+            assert_eq!(post["kind"], "polygon");
+            assert_eq!(post["points"], json!([[48.07, 11.64], [48.07, 11.65], [48.08, 11.65]]));
+        }
+        assert_eq!(posts[0]["callsign"], "Area 51");
+        assert!(
+            p.form.points.is_empty() && !p.form.sending,
+            "the answer clears the drawing"
+        );
+        assert!(!shapes.has(PREVIEW_KEY));
+    }
+
+    #[test]
+    fn a_send_under_way_takes_no_second_one() {
+        let backend = Backend::new();
+        let (mut p, mut shapes, mut out) = (Tak::default(), ShapeSet::new("tak"), Outbox::default());
+        with_host(&mut p, &backend, &mut shapes, &mut out, |p, h| {
+            p.set_mode(PlaceMode::Drawing, h);
+            p.start_placing(h);
+            for at in [[11.64, 48.07], [11.65, 48.07], [11.65, 48.08]] {
+                p.map_event(MapEvent::Picked(at), h);
+            }
+            p.form.marker_name = "Area 51".into();
+            p.send_points(h);
+            assert!(p.form.sending);
+            let under_way = |p: &Tak| p.jobs.iter().filter(|j| matches!(j, Job::Act("shape", _))).count();
+            assert_eq!(under_way(p), 1, "one send is under way");
+            // A second Send of the same drawing does nothing while the first
+            // is out, whatever the buttons allow.
+            p.send_points(h);
+            assert!(p.form.sending);
+            assert_eq!(p.form.points.len(), 3, "the points are unchanged");
+            assert_eq!(under_way(p), 1, "no second send was started");
+        });
+        answer_of(
+            &mut p,
+            &backend,
+            &mut shapes,
+            &mut out,
+            "Drawing sent to 2 connection(s).",
+        );
+        assert!(p.form.points.is_empty() && !p.form.sending);
+        let posts = posted(&backend, "/api/tak/shape");
+        assert_eq!(posts.len(), 1, "exactly one POST went out, {posts:?}");
+    }
+
+    #[test]
+    fn a_rectangle_stops_at_four_corners_and_needs_all_of_them() {
+        let backend = Backend::new();
+        let (mut p, mut shapes, mut out) = (Tak::default(), ShapeSet::new("tak"), Outbox::default());
+        with_host(&mut p, &backend, &mut shapes, &mut out, |p, h| {
+            p.set_mode(PlaceMode::Drawing, h);
+            p.set_shape_kind("rectangle");
+            p.start_placing(h);
+            for at in [[11.64, 48.07], [11.64, 48.08], [11.65, 48.08]] {
+                p.map_event(MapEvent::Picked(at), h);
+            }
+            p.send_points(h);
+            assert!(!p.form.sending, "three corners are no rectangle yet");
+            p.map_event(MapEvent::Picked([11.65, 48.07]), h);
+            assert_eq!(p.form.points.len(), 4);
+            for _ in 0..2 {
+                p.map_event(MapEvent::Picked([11.9, 48.9]), h);
+            }
+            assert_eq!(p.form.points.len(), 4, "a rectangle has four corners");
+            assert!(p.form.placing, "the picking goes on");
+            p.send_points(h);
+        });
+        let told = out
+            .notices
+            .iter()
+            .filter(|(_, level, text)| *level == "warning" && text.contains("A rectangle has four corners."))
+            .count();
+        assert_eq!(told, 1, "said once, not per further click: {:?}", out.notices);
+        let posts = posted(&backend, "/api/tak/shape");
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert_eq!(posts[0]["kind"], "rectangle");
+        assert_eq!(
+            posts[0]["callsign"], "Rectangle",
+            "the name stands in when the field is empty"
+        );
+        assert_eq!(
+            posts[0]["points"],
+            json!([[48.07, 11.64], [48.08, 11.64], [48.08, 11.65], [48.07, 11.65]])
+        );
+    }
+
+    #[test]
+    fn a_polygon_stops_at_what_the_core_takes() {
+        let backend = Backend::new();
+        let (mut p, mut shapes, mut out) = (Tak::default(), ShapeSet::new("tak"), Outbox::default());
+        with_host(&mut p, &backend, &mut shapes, &mut out, |p, h| {
+            p.set_mode(PlaceMode::Drawing, h);
+            p.start_placing(h);
+            for i in 0..model::ROUTE_MAX {
+                p.map_event(MapEvent::Picked([11.0 + i as f64 / 1000.0, 48.0]), h);
+            }
+            for _ in 0..2 {
+                p.map_event(MapEvent::Picked([11.9, 48.9]), h);
+            }
+            assert_eq!(p.form.points.len(), model::ROUTE_MAX, "the drawing is full");
+            p.undo_point(h);
+            p.map_event(MapEvent::Picked([11.5, 48.5]), h);
+            assert_eq!(p.form.points.len(), model::ROUTE_MAX, "room made is filled again");
+        });
+        let told = out
+            .notices
+            .iter()
+            .filter(|(_, level, text)| *level == "warning" && text.contains("A drawing holds at most 100 points."))
+            .count();
+        assert_eq!(told, 1, "said once, not per further click: {:?}", out.notices);
+        assert!(backend.posts("/api/tak/shape").is_empty(), "nothing was sent");
+    }
+
+    #[test]
+    fn markers_and_circles_are_placed_with_one_click() {
+        let backend = Backend::new();
+        let (mut p, mut shapes, mut out) = (Tak::default(), ShapeSet::new("tak"), Outbox::default());
+        with_host(&mut p, &backend, &mut shapes, &mut out, |p, h| {
+            assert_eq!(p.form.mode, PlaceMode::Marker);
+            p.form.marker_affiliation = "hostile".into();
+            p.form.marker_symbol = "G-E-V".into();
+            p.form.marker_name = "T72".into();
+            p.start_placing(h);
+            p.map_event(MapEvent::Picked([11.6, 48.1]), h);
+            assert!(!p.form.placing, "a marker is placed with one click");
+            assert!(p.form.points.is_empty());
+        });
+        let posts = posted(&backend, "/api/tak/marker");
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert_eq!(posts[0]["type"], "a-h-G-E-V");
+        assert_eq!(posts[0]["callsign"], "T72");
+        assert_eq!(posts[0]["lat"], 48.1);
+        assert_eq!(posts[0]["lon"], 11.6);
+
+        with_host(&mut p, &backend, &mut shapes, &mut out, |p, h| {
+            p.set_mode(PlaceMode::Circle, h);
+            p.form.marker_name.clear();
+            assert_eq!(p.form.radius, "500");
+            p.start_placing(h);
+            p.map_event(MapEvent::Picked([11.5, 48.5]), h);
+            assert!(!p.form.placing);
+        });
+        let posts = posted(&backend, "/api/tak/circle");
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert_eq!(posts[0]["lat"], 48.5);
+        assert_eq!(posts[0]["lon"], 11.5);
+        assert_eq!(posts[0]["radius"], 500.0);
+        assert_eq!(
+            posts[0]["callsign"], "Circle",
+            "the name stands in when the field is empty"
+        );
+
+        with_host(&mut p, &backend, &mut shapes, &mut out, |p, h| {
+            p.form.radius = "wide".into();
+            p.start_placing(h);
+            p.map_event(MapEvent::Picked([11.5, 48.5]), h);
+            assert!(!p.form.placing);
+        });
+        assert_eq!(backend.posts("/api/tak/circle").len(), 1, "nothing was sent");
+        assert!(
+            out.notices.iter().any(|(_, level, _)| *level == "warning"),
+            "{:?}",
+            out.notices
+        );
     }
 }

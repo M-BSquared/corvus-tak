@@ -5,13 +5,25 @@ offline ground control station for PX4 and ArduPilot.
 
 The contacts and markers of ATAK, CivTAK and WinTAK on the Home map, and the
 aircraft on theirs: the local network, a TAK Server over TCP or TLS, the
-callsign, and what is shared. The network side is part of Corvus GCS
+callsign, and what is shared. The plugin's tab is the ATAK style interface:
+markers placed from a palette of affiliations and symbols, routes, circles and
+drawings drawn on the map, and the routes and drawings of the other TAK
+clients next to their markers. The network side is part of Corvus GCS
 (`src/core/src/tak`); this is the interface to it.
 
 Install it in Corvus GCS under Settings, Plugins. The full description is in
 the [Corvus guide](https://m-bsquared.github.io/CorvusGCS/guide/plugins.html#tak).
 
 ## What it is
+
+The palette the operator places with covers the four affiliations (friend,
+hostile, neutral, unknown) and the plain spot marker, over the ground, air and
+sea symbols ATAK draws. A route takes its points click by click, with a preview
+line on the map until it is sent; a circle takes a centre and a radius; a
+drawing takes its corners as a polygon or a rectangle, with the ring closed on
+every map that sees it. Both ways travel: what the operator draws reaches every
+TAK client on the connections that may send, and the routes, circles and
+freehand drawings that arrive are drawn on the Home map.
 
 A Rust crate (`corvus_plugin_tak`) built on `corvus_api`, the plugin API of Corvus GCS, and
 built into a WebAssembly module that every system runs, published from this repository.

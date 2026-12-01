@@ -15,9 +15,12 @@ use corvus_api::ui::tip::HoverTr;
 use corvus_api::ui::{formfield, icons};
 use serde_json::{json, Value};
 
-use super::model::{age_text, distance_m, distance_text, Contact, Filter, AFFILIATIONS, CLASSES, ROLES, TEAMS};
+use super::model::{
+    age_text, distance_m, distance_text, Contact, Filter, AFFILIATIONS, CLASSES, PLACE_AFFILIATIONS, PLACE_SYMBOLS,
+    ROLES, SHAPE_KINDS, SPOT, TEAMS,
+};
 use super::model::{ENTITIES_PLUGIN, ENTITY_UID_PREFIX};
-use super::{Editor, Tak};
+use super::{Editor, PlaceMode, Tak};
 
 const GAP: f32 = 10.0;
 const ROW_GAP: f32 = 5.0;
@@ -35,7 +38,7 @@ pub fn show(p: &mut Tak, ui: &mut egui::Ui, area: Rect, h: &mut Host) -> f32 {
     y = identity(p, ui, x, y, w, h) + GAP;
     y = map_filter(p, ui, x, y, w, h) + GAP;
     y = contacts(p, ui, x, y, w, h) + GAP;
-    y = marker_form(p, ui, x, y, w, h) + GAP;
+    y = place_form(p, ui, x, y, w, h) + GAP;
     y = chat(p, ui, x, y, w, h);
     y - area.top()
 }
@@ -584,7 +587,8 @@ fn affiliation_label(a: &str) -> &'static str {
         "friend" => "Friend",
         "hostile" => "Hostile",
         "neutral" => "Neutral",
-        _ => "Unknown",
+        "unknown" => "Unknown",
+        _ => "Point",
     }
 }
 
@@ -834,50 +838,160 @@ fn detail(p: &mut Tak, ui: &mut egui::Ui, x: f32, y: f32, w: f32, c: &Contact, h
     end
 }
 
-// ---- a marker -----------------------------------------------------------------
+// ---- placing on the map -------------------------------------------------------
 
-fn marker_form(p: &mut Tak, ui: &mut egui::Ui, x: f32, y: f32, w: f32, h: &mut Host) -> f32 {
-    let (mut bottom, ()) = head(ui, x, y, w, "Place a marker", |_, _| ());
-    bottom += GAP;
-    let kinds = [
-        Choice::new("b-m-p-s-p-i", translate("Spot marker").into_owned()),
-        Choice::new("a-f-G-U-C", translate("Friendly ground unit").into_owned()),
-        Choice::new("a-h-G", translate("Hostile ground").into_owned()),
-        Choice::new("a-n-G", translate("Neutral ground").into_owned()),
-        Choice::new("a-u-G", translate("Unknown ground").into_owned()),
-    ];
-    let mut picked = None;
-    let current = p.form.marker_type.clone();
-    bottom = formfield::field(ui, x, bottom, w, "Type", "", |ui, cy| {
-        picked = formfield::select(ui, x, cy, w, &kinds, &current, "tak-marker-type");
-        formfield::control_h()
-    }) + GAP;
-    if let Some(k) = picked {
-        p.form.marker_type = k;
+/// The placeholder of the name field, per mode.
+fn name_hint(mode: PlaceMode) -> &'static str {
+    match mode {
+        PlaceMode::Marker => "Rally point",
+        PlaceMode::Route => "Patrol",
+        PlaceMode::Circle => "Keep out",
+        PlaceMode::Drawing => "Area 51",
     }
+}
+
+fn place_form(p: &mut Tak, ui: &mut egui::Ui, x: f32, y: f32, w: f32, h: &mut Host) -> f32 {
+    let (mut bottom, ()) = head(ui, x, y, w, "Place on the map", |_, _| ());
+    bottom += GAP;
+    let modes = [
+        (PlaceMode::Marker, "Marker", "map-pin"),
+        (PlaceMode::Route, "Route", "route"),
+        (PlaceMode::Circle, "Circle", "circle"),
+        (PlaceMode::Drawing, "Drawing", "spline"),
+    ];
+    let bw = (w - 3.0 * ROW_GAP) / 4.0;
+    let bh = Button::new("Drawing", Variant::Secondary).small().height();
+    let mut picked_mode = None;
+    for (i, (mode, label, icon)) in modes.iter().enumerate() {
+        let variant = if p.form.mode == *mode {
+            Variant::Primary
+        } else {
+            Variant::Secondary
+        };
+        let at = Rect::from_min_size(Pos2::new(x + i as f32 * (bw + ROW_GAP), bottom), Vec2::new(bw, bh));
+        if Button::new(label, variant)
+            .small()
+            .icon(icon)
+            .show(ui, at, ("tak-place-mode", i))
+        {
+            picked_mode = Some(*mode);
+        }
+    }
+    if let Some(m) = picked_mode {
+        p.set_mode(m, h);
+    }
+    bottom += bh + GAP;
+
+    let hint = name_hint(p.form.mode);
     let name = &mut p.form.marker_name;
     bottom = formfield::field(ui, x, bottom, w, "Name", "", |ui, cy| {
-        formfield::input(ui, x, cy, w, name, "Rally point", false, false, "tak-marker-name");
+        formfield::input(ui, x, cy, w, name, hint, false, false, "tak-place-name");
         formfield::control_h()
     }) + GAP;
     let remarks = &mut p.form.marker_remarks;
     bottom = formfield::field(ui, x, bottom, w, "Remarks", "", |ui, cy| {
-        formfield::input(ui, x, cy, w, remarks, "", false, false, "tak-marker-remarks");
+        formfield::input(ui, x, cy, w, remarks, "", false, false, "tak-place-remarks");
         formfield::control_h()
     }) + GAP;
+
+    match p.form.mode {
+        PlaceMode::Marker => {
+            let groups: Vec<Choice> = PLACE_AFFILIATIONS
+                .iter()
+                .map(|(name, _)| Choice::new(*name, translate(affiliation_label(name)).into_owned()))
+                .collect();
+            let current = p.form.marker_affiliation.clone();
+            let mut picked = None;
+            bottom = formfield::field(ui, x, bottom, w, "Affiliation", "", |ui, cy| {
+                picked = formfield::select(ui, x, cy, w, &groups, &current, "tak-place-affiliation");
+                formfield::control_h()
+            }) + GAP;
+            if let Some(g) = picked {
+                p.form.marker_affiliation = g;
+            }
+            let symbols: Vec<Choice> = if p.form.marker_affiliation == "point" {
+                vec![Choice::new(SPOT, translate("Spot marker").into_owned())]
+            } else {
+                PLACE_SYMBOLS
+                    .iter()
+                    .map(|(atom, label)| Choice::new(*atom, translate(label).into_owned()))
+                    .collect()
+            };
+            let current = if p.form.marker_affiliation == "point" {
+                SPOT
+            } else {
+                p.form.marker_symbol.as_str()
+            };
+            let mut picked = None;
+            bottom = formfield::field(ui, x, bottom, w, "Symbol", "", |ui, cy| {
+                picked = formfield::select(ui, x, cy, w, &symbols, current, "tak-place-symbol");
+                formfield::control_h()
+            }) + GAP;
+            if let Some(s) = picked.filter(|s| s.as_str() != SPOT) {
+                p.form.marker_symbol = s;
+            }
+            let placing = p.form.placing;
+            let button = if placing {
+                Button::new("Cancel", Variant::Secondary).small()
+            } else {
+                Button::new("Place on the map", Variant::Primary)
+                    .small()
+                    .icon("map-pin")
+            };
+            bottom = one_shot(p, ui, x, bottom, button, h);
+            if placing {
+                bottom += 6.0 + note(ui, x, bottom + 6.0, w, p.pick_hint(), style::text_2());
+            }
+        }
+        PlaceMode::Route => {
+            bottom = point_buttons(p, ui, x, bottom, w, h);
+        }
+        PlaceMode::Drawing => {
+            let kinds: Vec<Choice> = SHAPE_KINDS
+                .iter()
+                .map(|(value, label)| Choice::new(*value, translate(label).into_owned()))
+                .collect();
+            let current = p.form.shape_kind.clone();
+            let mut picked = None;
+            bottom = formfield::field(ui, x, bottom, w, "Kind", "", |ui, cy| {
+                picked = formfield::select(ui, x, cy, w, &kinds, &current, "tak-shape-kind");
+                formfield::control_h()
+            }) + GAP;
+            if let Some(k) = picked {
+                p.set_shape_kind(&k);
+            }
+            bottom = point_buttons(p, ui, x, bottom, w, h);
+        }
+        PlaceMode::Circle => {
+            let radius = &mut p.form.radius;
+            bottom = formfield::field(ui, x, bottom, w, "Radius", "", |ui, cy| {
+                formfield::input(ui, x, cy, w, radius, "500", true, false, "tak-circle-radius");
+                formfield::control_h()
+            }) + GAP;
+            let placing = p.form.placing;
+            let button = if placing {
+                Button::new("Cancel", Variant::Secondary).small()
+            } else {
+                Button::new("Place on the map", Variant::Primary).small().icon("circle")
+            };
+            bottom = one_shot(p, ui, x, bottom, button, h);
+            if placing {
+                bottom += 6.0 + note(ui, x, bottom + 6.0, w, p.pick_hint(), style::text_2());
+            }
+        }
+    }
+    bottom
+}
+
+/// The Place/Cancel toggle of the one shot modes: the same button waits for
+/// the click and gives the pick up.
+fn one_shot(p: &mut Tak, ui: &mut egui::Ui, x: f32, y: f32, button: Button<'_>, h: &mut Host) -> f32 {
     let placing = p.form.placing;
-    let button = if placing {
-        Button::new("Cancel", Variant::Secondary).small()
-    } else {
-        Button::new("Place on the map", Variant::Primary)
-            .small()
-            .icon("map-pin")
-    };
     let (bw, bh) = (button.width(ui), button.height());
     if button.show(
         ui,
-        Rect::from_min_size(Pos2::new(x, bottom), Vec2::new(bw, bh)),
-        "tak-marker-place",
+        Rect::from_min_size(Pos2::new(x, y), Vec2::new(bw, bh)),
+        "tak-place-go",
     ) {
         if placing {
             p.stop_placing(h);
@@ -885,17 +999,62 @@ fn marker_form(p: &mut Tak, ui: &mut egui::Ui, x: f32, y: f32, w: f32, h: &mut H
             p.start_placing(h);
         }
     }
-    bottom += bh;
+    y + bh
+}
+
+/// The Draw, Undo, Send, Cancel row of the modes that collect points, with
+/// the point count and the hint of the pick that is waited on.
+fn point_buttons(p: &mut Tak, ui: &mut egui::Ui, x: f32, y: f32, w: f32, h: &mut Host) -> f32 {
+    let (placing, sending, count) = (p.form.placing, p.form.sending, p.form.points.len());
+    let send_hint = match p.form.mode {
+        PlaceMode::Drawing if p.form.shape_kind == "rectangle" => "A rectangle has four corners.",
+        PlaceMode::Drawing => "A drawing needs at least three points.",
+        _ => "A route needs at least two points.",
+    };
+    let bh = Button::new("Draw", Variant::Primary).small().height();
+    let buttons = [
+        Button::new("Draw", Variant::Primary)
+            .small()
+            .icon("pen-line")
+            .enabled(!placing && !sending)
+            .title("Escape or a right click ends the drawing."),
+        Button::new("Undo", Variant::Secondary)
+            .small()
+            .icon("rotate-ccw")
+            .enabled(count > 0 && !sending),
+        Button::new("Send", Variant::Primary)
+            .small()
+            .icon("send")
+            .enabled(p.can_send() && !sending)
+            .title(if sending { "" } else { send_hint }),
+        Button::new("Cancel", Variant::Secondary)
+            .small()
+            .enabled(placing || count > 0),
+    ];
+    let mut at = Pos2::new(x, y);
+    let mut pressed = None;
+    for (i, b) in buttons.into_iter().enumerate() {
+        let r = Rect::from_min_size(at, Vec2::new(b.width(ui), bh));
+        at.x += b.width(ui) + ROW_GAP;
+        if b.show(ui, r, ("tak-draw-button", i)) {
+            pressed = Some(i);
+        }
+    }
+    let mut bottom = y + bh;
+    if let Some(i) = pressed {
+        match i {
+            0 => p.start_placing(h),
+            1 => p.undo_point(h),
+            2 => p.send_points(h),
+            _ => p.drop_points(h),
+        }
+    }
+    if count > 0 {
+        let said = translate_fmt("{n} point(s)", &[("n", &count.to_string())]);
+        bottom += 4.0 + line(ui, x, bottom + 4.0, w, &said, 10.5, Weight::W400, style::text_3());
+    }
     if placing {
-        bottom += 6.0
-            + note(
-                ui,
-                x,
-                bottom + 6.0,
-                w,
-                "Click the map to place the marker. Escape or a right click cancels.",
-                style::text_2(),
-            );
+        bottom += 6.0 + note(ui, x, bottom + 6.0, w, p.pick_hint(), style::text_2());
     }
     bottom
 }

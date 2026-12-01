@@ -8,6 +8,29 @@ use serde_json::{json, Value};
 
 pub const AFFILIATIONS: [&str; 4] = ["friend", "hostile", "neutral", "unknown"];
 pub const CLASSES: [&str; 5] = ["unit", "point", "route", "drawing", "alert"];
+/// The groups a marker can be placed as: `(name, atom)`. The "point" group has
+/// no affiliation and stands for the plain spot marker.
+pub const PLACE_AFFILIATIONS: [(&str, &str); 5] = [
+    ("friend", "a-f"),
+    ("hostile", "a-h"),
+    ("neutral", "a-n"),
+    ("unknown", "a-u"),
+    ("point", ""),
+];
+/// The symbols a marker can be placed with: `(atom, label)`.
+pub const PLACE_SYMBOLS: [(&str, &str); 9] = [
+    ("G-U-C", "Person"),
+    ("G-E-V", "Vehicle"),
+    ("G-I", "Installation"),
+    ("G-H", "HQ"),
+    ("A-C-F", "Fixed wing aircraft"),
+    ("A-M-H", "Helicopter"),
+    ("A-M-F-Q", "Drone"),
+    ("S-C", "Ship"),
+    ("U-C", "Submarine"),
+];
+/// The type of the plain spot marker, the only one of the "point" group.
+pub const SPOT: &str = "b-m-p-s-p-i";
 pub const TEAMS: [&str; 14] = [
     "White",
     "Yellow",
@@ -36,6 +59,36 @@ pub const ROLES: [&str; 8] = [
 ];
 pub const MAX_CHAT: usize = 100;
 pub const MAX_CONTACTS: usize = 1000;
+/// How many vertices a route or drawing from the core is kept for.
+pub const MAX_POINTS: usize = 128;
+/// The most points a route or a polygon the operator draws may have: the core
+/// takes no more than 100 vertices of either. What arrives may carry more.
+pub const ROUTE_MAX: usize = 100;
+/// The kinds of point drawing the operator can place: `(value, label)`.
+pub const SHAPE_KINDS: [(&str, &str); 2] = [("polygon", "Polygon"), ("rectangle", "Rectangle")];
+
+/// The CoT type of a marker to place: the group's atom and the symbol's, or
+/// the spot point for the "point" group and for a name the palette does not
+/// know (the operator picks from the palette, so it cannot happen).
+pub fn marker_type(affiliation: &str, symbol: &str) -> String {
+    let Some((_, atom)) = PLACE_AFFILIATIONS.iter().find(|(name, _)| *name == affiliation) else {
+        return SPOT.to_string();
+    };
+    if atom.is_empty() {
+        SPOT.to_string()
+    } else {
+        format!("{atom}-{symbol}")
+    }
+}
+
+/// Whether the core takes `kind` as a marker type: its own rule, kept here so
+/// the palette can be held to it without reaching into the core.
+pub fn type_ok(kind: &str) -> bool {
+    !kind.is_empty()
+        && kind.len() <= 64
+        && kind.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+        && (kind.starts_with("a-") || kind.starts_with("b-m-p"))
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Contact {
@@ -57,6 +110,10 @@ pub struct Contact {
     pub stale: bool,
     pub source: String,
     pub age_s: f64,
+    /// The vertices of a route or drawing, `(lat, lon)`.
+    pub points: Vec<(f64, f64)>,
+    /// The radius of a circle drawing, metres.
+    pub radius_m: Option<f64>,
 }
 
 fn text(v: &Value, key: &str) -> String {
@@ -65,6 +122,34 @@ fn text(v: &Value, key: &str) -> String {
 
 fn num(v: &Value, key: &str) -> Option<f64> {
     v.get(key).and_then(Value::as_f64).filter(|n| n.is_finite())
+}
+
+/// The `[lat, lon]` pairs of a route or drawing: at most [`MAX_POINTS`], each
+/// two finite numbers on the globe, the malformed ones left out.
+fn track_points(v: &Value) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for p in v.get("points").and_then(Value::as_array).into_iter().flatten() {
+        if out.len() >= MAX_POINTS {
+            break;
+        }
+        let pair = p.as_array().filter(|a| a.len() == 2).and_then(|a| {
+            match (a.first().and_then(Value::as_f64), a.get(1).and_then(Value::as_f64)) {
+                (Some(lat), Some(lon))
+                    if lat.is_finite()
+                        && lon.is_finite()
+                        && (-90.0..=90.0).contains(&lat)
+                        && (-180.0..=180.0).contains(&lon) =>
+                {
+                    Some((lat, lon))
+                }
+                _ => None,
+            }
+        });
+        if let Some(pt) = pair {
+            out.push(pt);
+        }
+    }
+    out
 }
 
 impl Contact {
@@ -95,6 +180,8 @@ impl Contact {
             stale: v.get("stale").and_then(Value::as_bool).unwrap_or(false),
             source: text(v, "source"),
             age_s: num(v, "age_s").unwrap_or(0.0),
+            points: track_points(v),
+            radius_m: num(v, "radius_m").filter(|r| *r > 0.0),
             uid,
             lat,
             lon,
@@ -406,6 +493,49 @@ impl Mirror {
             _ => Err(format!("More than one contact matches {query}; use its uid.")),
         }
     }
+}
+
+// ---- placing on the network ---------------------------------------------------
+
+/// The body of `POST /api/tak/route`: the points as `[lat, lon]` pairs in
+/// order, the name as the callsign ("Route" when empty) and the remarks.
+pub fn route_body(points: &[(f64, f64)], name: &str, remarks: &str) -> Value {
+    let name = name.trim();
+    json!({
+        "callsign": if name.is_empty() { "Route" } else { name },
+        "remarks": remarks.trim(),
+        "points": points.iter().map(|(lat, lon)| json!([lat, lon])).collect::<Vec<_>>(),
+    })
+}
+
+/// The body of `POST /api/tak/circle`: the centre, the radius in metres, the
+/// name as the callsign ("Circle" when empty) and the remarks.
+pub fn circle_body(lat: f64, lon: f64, radius: f64, name: &str, remarks: &str) -> Value {
+    let name = name.trim();
+    json!({
+        "callsign": if name.is_empty() { "Circle" } else { name },
+        "remarks": remarks.trim(),
+        "lat": lat,
+        "lon": lon,
+        "radius": radius,
+    })
+}
+
+/// The body of `POST /api/tak/shape`: the kind, the points as `[lat, lon]`
+/// pairs in order, the name as the callsign ("Polygon" or "Rectangle" when
+/// empty) and the remarks. The core closes the ring itself.
+pub fn shape_body(kind: &str, points: &[(f64, f64)], name: &str, remarks: &str) -> Value {
+    let name = name.trim();
+    json!({
+        "kind": kind,
+        "callsign": if name.is_empty() {
+            if kind == "rectangle" { "Rectangle" } else { "Polygon" }
+        } else {
+            name
+        },
+        "remarks": remarks.trim(),
+        "points": points.iter().map(|(lat, lon)| json!([lat, lon])).collect::<Vec<_>>(),
+    })
 }
 
 // ---- working with Map Entities ------------------------------------------------
@@ -725,5 +855,99 @@ mod tests {
             ),
             ("12 s", "4 min", "3 h")
         );
+    }
+
+    #[test]
+    fn the_palette_composes_types_the_core_takes() {
+        for (group, _) in PLACE_AFFILIATIONS {
+            for (symbol, _) in PLACE_SYMBOLS {
+                let kind = marker_type(group, symbol);
+                assert!(type_ok(&kind), "{kind}");
+            }
+        }
+        assert_eq!(marker_type("point", "G-U-C"), SPOT);
+        assert_eq!(marker_type("hostile", "G-E-V"), "a-h-G-E-V");
+        assert_eq!(marker_type("friend", "A-M-F-Q"), "a-f-A-M-F-Q");
+        assert_eq!(marker_type("unknown", "U-C"), "a-u-U-C");
+        assert_eq!(marker_type("neutral", "S-C"), "a-n-S-C");
+        assert!(type_ok(SPOT) && type_ok("a-f-G-U-C"));
+        assert!(!type_ok("") && !type_ok("t-x-d-d") && !type_ok("a-f-G\"><x"));
+        assert!(!type_ok(&format!("a-f-{}", "x".repeat(70))), "too long for the core");
+    }
+
+    #[test]
+    fn routes_and_drawings_arrive_with_their_geometry() {
+        let mut v = c("r", "Route Alfa", "b-m-r", "route", "other", "", 38.87481);
+        v["points"] = json!([
+            [38.87481, -77.03521],
+            [38.87482, -77.03522],
+            "not a pair",
+            [38.87484],
+            [91.0, 0.0],
+            [1.0, "x"],
+            [0.0, 181.0]
+        ]);
+        let route = Contact::from_json(&v).unwrap();
+        assert_eq!(route.points, [(38.87481, -77.03521), (38.87482, -77.03522)]);
+        assert!(route.radius_m.is_none());
+
+        let mut v = c("s", "Shape 324", "u-d-c-c", "drawing", "other", "", 38.8814);
+        v["radius_m"] = json!(393.0);
+        let circle = Contact::from_json(&v).unwrap();
+        assert_eq!(circle.radius_m, Some(393.0));
+        assert!(circle.points.is_empty());
+
+        let mut v = c("z", "Zero", "u-d-c-c", "drawing", "other", "", 1.0);
+        v["radius_m"] = json!(0.0);
+        assert!(Contact::from_json(&v).unwrap().radius_m.is_none());
+
+        let many: Vec<Value> = (0..130).map(|i| json!([1.0 + i as f64 / 100.0, 2.0])).collect();
+        let mut v = c("many", "Many", "b-m-r", "route", "other", "", 1.0);
+        v["points"] = Value::Array(many);
+        assert_eq!(Contact::from_json(&v).unwrap().points.len(), MAX_POINTS);
+
+        let plain = Contact::from_json(&c("u", "U", "a-f-G-U-C", "unit", "friend", "ground", 1.0)).unwrap();
+        assert!(plain.points.is_empty() && plain.radius_m.is_none());
+    }
+
+    #[test]
+    fn the_route_and_circle_bodies_say_what_the_core_expects() {
+        let pts = [(48.0795, 11.6385), (48.1, 11.7), (48.2, 11.8)];
+        let body = route_body(&pts, "  Patrol 1 ", " fly low ");
+        assert_eq!(body["callsign"], "Patrol 1");
+        assert_eq!(body["remarks"], "fly low");
+        assert_eq!(body["points"], json!([[48.0795, 11.6385], [48.1, 11.7], [48.2, 11.8]]));
+        assert_eq!(route_body(&pts, "", "")["callsign"], "Route");
+        assert_eq!(route_body(&pts, "", "")["remarks"], "");
+
+        let body = circle_body(48.5, 11.5, 800.0, "Keep out", " stay clear ");
+        assert_eq!(body["callsign"], "Keep out");
+        assert_eq!(body["remarks"], "stay clear");
+        assert_eq!(body["lat"], 48.5);
+        assert_eq!(body["lon"], 11.5);
+        assert_eq!(body["radius"], 800.0);
+        assert_eq!(circle_body(1.0, 2.0, 10.0, "  ", "")["callsign"], "Circle");
+    }
+
+    #[test]
+    fn the_shape_bodies_say_what_the_core_expects() {
+        let corners = [(48.07, 11.64), (48.07, 11.65), (48.08, 11.65), (48.08, 11.64)];
+        let body = shape_body("polygon", &corners, "  Area 51 ", " keep clear ");
+        assert_eq!(body["kind"], "polygon");
+        assert_eq!(body["callsign"], "Area 51");
+        assert_eq!(body["remarks"], "keep clear");
+        assert_eq!(
+            body["points"],
+            json!([[48.07, 11.64], [48.07, 11.65], [48.08, 11.65], [48.08, 11.64]])
+        );
+        assert_eq!(shape_body("polygon", &corners, "", "")["callsign"], "Polygon");
+
+        let body = shape_body("rectangle", &corners, "Hold", "");
+        assert_eq!(body["kind"], "rectangle");
+        assert_eq!(body["callsign"], "Hold");
+        assert_eq!(body["points"].as_array().map(Vec::len), Some(4));
+        assert_eq!(shape_body("rectangle", &corners, " ", "")["callsign"], "Rectangle");
+        assert_eq!(SHAPE_KINDS[0].0, "polygon");
+        assert_eq!(SHAPE_KINDS[1].0, "rectangle");
     }
 }
