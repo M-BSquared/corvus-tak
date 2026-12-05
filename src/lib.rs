@@ -96,6 +96,7 @@ pub struct Form {
     pub placing: bool,
     /// The points of the route or drawing being drawn, `(lat, lon)`.
     pub points: Vec<(f64, f64)>,
+    preview_pts: usize,
     /// What was drawn is on its way out; it clears when the answer says so.
     pub sending: bool,
     /// The operator was told the collection is full; until it has room again.
@@ -117,6 +118,7 @@ impl Default for Form {
             shape_kind: model::SHAPE_KINDS[0].0.into(),
             placing: false,
             points: Vec::new(),
+            preview_pts: 0,
             sending: false,
             told_full: false,
             chat: String::new(),
@@ -191,7 +193,7 @@ impl Plugin for Tak {
             name: "TAK",
             icon: "radio-tower",
             description: "ATAK, CivTAK and WinTAK contacts and markers on the Home map, and the aircraft on theirs",
-            version: "2.2.0",
+            version: "2.3.0",
             order: 36,
             can_tab: true,
         }
@@ -276,6 +278,17 @@ impl Plugin for Tak {
             }
             MapEvent::Picked(at) => self.place(at, h),
             MapEvent::PickCancelled => self.form.placing = false,
+            MapEvent::Delete(key) => {
+                if let Some(uid) = key
+                    .strip_prefix(KEY_PREFIX)
+                    .filter(|u| self.mirror.contacts.contains_key(*u))
+                    .map(str::to_string)
+                {
+                    self.act("delete", "/api/tak/delete", json!({"uid": uid}), h);
+                    self.select(None);
+                }
+            }
+            MapEvent::Deselect => self.select(None),
             MapEvent::DoubleClick(_) | MapEvent::Drag(..) | MapEvent::DragEnd(..) => {}
         }
     }
@@ -641,6 +654,10 @@ impl Tak {
         self.form.told_full = false;
         self.form.sending = false;
         h.map().remove(PREVIEW_KEY);
+        for i in 0..self.form.preview_pts {
+            h.map().remove(&format!("{PREVIEW_KEY}-pt-{i}"));
+        }
+        self.form.preview_pts = 0;
     }
 
     /// The most points the mode at hand collects: a route or a polygon stops
@@ -661,7 +678,8 @@ impl Tak {
         }
     }
 
-    /// The line or ring through the points collected so far, until it is sent.
+    /// The line or ring through the points collected so far, plus a numbered dot
+    /// for each vertex from the first click on, until it is sent.
     fn draw_preview(&mut self, h: &mut Host) {
         let pts: Vec<[f64; 2]> = self.form.points.iter().map(|(lat, lon)| [*lon, *lat]).collect();
         let style = Style::color(DEFAULT_COLOR);
@@ -677,6 +695,24 @@ impl Tak {
                 h.map().remove(PREVIEW_KEY);
             }
         }
+        for (i, at) in pts.iter().enumerate() {
+            h.map().marker(
+                &format!("{PREVIEW_KEY}-pt-{i}"),
+                *at,
+                "",
+                &format!("{}", i + 1),
+                "",
+                style,
+                Some(14.0),
+                i + 1 == pts.len(),
+                false,
+                false,
+            );
+        }
+        for i in pts.len()..self.form.preview_pts {
+            h.map().remove(&format!("{PREVIEW_KEY}-pt-{i}"));
+        }
+        self.form.preview_pts = pts.len();
     }
 
     /// Adds a point to what is being drawn and goes on waiting for the next.
@@ -1024,13 +1060,20 @@ mod tests {
             p.start_placing(h);
             assert!(p.form.placing);
             p.map_event(MapEvent::Picked([11.0, 48.0]), h);
+            assert!(
+                h.map().has(&format!("{PREVIEW_KEY}-pt-0")),
+                "the first point shows a marker right away"
+            );
             p.map_event(MapEvent::Picked([11.1, 48.1]), h);
             assert_eq!(p.form.points, [(48.0, 11.0), (48.1, 11.1)]);
             assert!(p.form.placing, "the pick is asked for again after every point");
             assert!(h.map().has(PREVIEW_KEY), "the line so far is on the map");
+            assert!(h.map().has(&format!("{PREVIEW_KEY}-pt-1")));
             p.undo_point(h);
             assert_eq!(p.form.points, [(48.0, 11.0)]);
             assert!(!h.map().has(PREVIEW_KEY), "one point alone is no line");
+            assert!(h.map().has(&format!("{PREVIEW_KEY}-pt-0")));
+            assert!(!h.map().has(&format!("{PREVIEW_KEY}-pt-1")));
             p.map_event(MapEvent::Picked([11.2, 48.2]), h);
             p.map_event(MapEvent::PickCancelled, h);
             assert!(!p.form.placing, "Escape ends the drawing");

@@ -859,8 +859,14 @@ fn place_form(p: &mut Tak, ui: &mut egui::Ui, x: f32, y: f32, w: f32, h: &mut Ho
         (PlaceMode::Circle, "Circle", "circle"),
         (PlaceMode::Drawing, "Drawing", "spline"),
     ];
-    let bw = (w - 3.0 * ROW_GAP) / 4.0;
     let bh = Button::new("Drawing", Variant::Secondary).small().height();
+    let widest: f32 = modes
+        .iter()
+        .map(|(_, label, icon)| Button::new(label, Variant::Secondary).small().icon(icon).width(ui))
+        .fold(0.0, f32::max);
+    let cols = if widest * 4.0 + 3.0 * ROW_GAP <= w + 0.5 { 4 } else { 2 };
+    let bw = (w - (cols - 1) as f32 * ROW_GAP) / cols as f32;
+    let rows = modes.len().div_ceil(cols);
     let mut picked_mode = None;
     for (i, (mode, label, icon)) in modes.iter().enumerate() {
         let variant = if p.form.mode == *mode {
@@ -868,7 +874,11 @@ fn place_form(p: &mut Tak, ui: &mut egui::Ui, x: f32, y: f32, w: f32, h: &mut Ho
         } else {
             Variant::Secondary
         };
-        let at = Rect::from_min_size(Pos2::new(x + i as f32 * (bw + ROW_GAP), bottom), Vec2::new(bw, bh));
+        let (col, row) = (i % cols, i / cols);
+        let at = Rect::from_min_size(
+            Pos2::new(x + col as f32 * (bw + ROW_GAP), bottom + row as f32 * (bh + ROW_GAP)),
+            Vec2::new(bw, bh),
+        );
         if Button::new(label, variant)
             .small()
             .icon(icon)
@@ -880,7 +890,7 @@ fn place_form(p: &mut Tak, ui: &mut egui::Ui, x: f32, y: f32, w: f32, h: &mut Ho
     if let Some(m) = picked_mode {
         p.set_mode(m, h);
     }
-    bottom += bh + GAP;
+    bottom += rows as f32 * bh + (rows - 1) as f32 * ROW_GAP + GAP;
 
     let hint = name_hint(p.form.mode);
     let name = &mut p.form.marker_name;
@@ -1034,13 +1044,18 @@ fn point_buttons(p: &mut Tak, ui: &mut egui::Ui, x: f32, y: f32, w: f32, h: &mut
     let mut at = Pos2::new(x, y);
     let mut pressed = None;
     for (i, b) in buttons.into_iter().enumerate() {
-        let r = Rect::from_min_size(at, Vec2::new(b.width(ui), bh));
-        at.x += b.width(ui) + ROW_GAP;
+        let bw = b.width(ui).min(w);
+        if at.x > x && at.x + bw > x + w + 0.5 {
+            at.x = x;
+            at.y += bh + ROW_GAP;
+        }
+        let r = Rect::from_min_size(at, Vec2::new(bw, bh));
+        at.x += bw + ROW_GAP;
         if b.show(ui, r, ("tak-draw-button", i)) {
             pressed = Some(i);
         }
     }
-    let mut bottom = y + bh;
+    let mut bottom = at.y + bh;
     if let Some(i) = pressed {
         match i {
             0 => p.start_placing(h),
